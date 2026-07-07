@@ -1,0 +1,171 @@
+"""
+Ollama connector & prompt template.
+
+Exposes the single interface the rest of the team builds against:
+
+    from src.models.local_client import query_local
+    result = query_local(task_input)
+    # {
+    #     "answer": str,
+    #     "confidence": float,
+    #     "reasoning": str,
+    #     "raw_response": str,
+    #     "model": str,
+    #     "latency_ms": float,
+    #     "parse_ok": bool,
+    # }
+
+Design goals:
+- Model name swappable via config.settings.LOCAL_MODEL (env var LOCAL_MODEL).
+- Never raises on a malformed model response — returns parse_ok=False and
+  confidence=0.0 instead, which src/router/policy.py should treat as an
+  automatic escalation signal.
+- Keeps latency + raw response for src/utils/logger.py (task_id, model
+  used, tokens, confidence, latency).
+"""
+
+import json
+import re
+import time
+
+import requests
+
+from config.settings import LOCAL_MODEL, OLLAMA_HOST, LOCAL_REQUEST_TIMEOUT_S
+
+# Prompt template (self-reported confidence)
+
+
+CONFIDENCE_PROMPT_TEMPLATE = """You are answering a task. Respond with ONLY valid JSON, no other text, no markdown code fences, no explanation before or after.
+
+Task: {task_input}
+
+Respond in exactly this JSON format:
+{{
+  "answer": "<your answer, concise>",
+  "confidence": <float between 0.0 and 1.0>,
+  "reasoning": "<one short sentence justifying your confidence>"
+}}
+
+Guidance for confidence scoring:
+- Use confidence >= 0.8 only if you are certain the answer is fully correct and the task is unambiguous.
+- Use confidence 0.5-0.8 if reasonably sure but there is some room for error or ambiguity.
+- Use confidence < 0.5 if the task requires knowledge you may not have, involves multi-step reasoning you're unsure about, is ambiguous, or you are guessing.
+- Do not inflate confidence. Under-confidence is safer than over-confidence for this system.
+"""
+
+
+def build_prompt(task_input: str) -> str:
+    """Fill the template with the actual task text."""
+    return CONFIDENCE_PROMPT_TEMPLATE.format(task_input=task_input)
+
+
+# JSON extraction helper
+
+def _extract_json(text: str) -> dict | None:
+    """
+    Try hard to pull a JSON object out of a model response that may include
+    stray text, markdown fences, or partial formatting. Small models often
+    don't follow "respond with ONLY JSON" perfectly.
+    """
+    text = text.strip()
+
+    # Strip markdown code fences if present
+    text = re.sub(r"^```(?:json)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+
+    # First attempt: parse the whole thing directly
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # Second attempt: find the first {...} block greedily
+    match = re.search(r"\{.*\}", text, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    return None
+
+
+
+# Main interface: query_local()
+
+def query_local(task_input: str, model: str = None) -> dict:
+    """
+    Send a task to the local Ollama model and return a parsed,
+    consistently-shaped result.
+
+    On any failure (network, timeout, bad JSON), returns confidence=0.0
+    and parse_ok=False rather than raising, so src/router/policy.py can
+    safely treat this as "escalate to remote."
+    """
+    model = model or LOCAL_MODEL
+    prompt = build_prompt(task_input)
+
+    start = time.time()
+    raw_text = ""
+    try:
+        response = requests.post(
+            f"{OLLAMA_HOST}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"temperature": 0.2},
+            },
+            timeout=LOCAL_REQUEST_TIMEOUT_S,
+        )
+        response.raise_for_status()
+        raw_text = response.json().get("response", "")
+    except requests.exceptions.RequestException as e:
+        latency_ms = (time.time() - start) * 1000
+        return {
+            "answer": "",
+            "confidence": 0.0,
+            "reasoning": f"local model request failed: {e}",
+            "raw_response": "",
+            "model": model,
+            "latency_ms": latency_ms,
+            "parse_ok": False,
+        }
+
+    latency_ms = (time.time() - start) * 1000
+    parsed = _extract_json(raw_text)
+
+    if parsed is None:
+        return {
+            "answer": raw_text.strip()[:500],  # best-effort fallback answer
+            "confidence": 0.0,
+            "reasoning": "failed to parse JSON from model response",
+            "raw_response": raw_text,
+            "model": model,
+            "latency_ms": latency_ms,
+            "parse_ok": False,
+        }
+
+    try:
+        confidence = float(parsed.get("confidence", 0.0))
+        confidence = max(0.0, min(1.0, confidence))  # clamp to [0,1]
+    except (TypeError, ValueError):
+        confidence = 0.0
+
+    return {
+        "answer": str(parsed.get("answer", "")),
+        "confidence": confidence,
+        "reasoning": str(parsed.get("reasoning", "")),
+        "raw_response": raw_text,
+        "model": model,
+        "latency_ms": latency_ms,
+        "parse_ok": True,
+    }
+
+
+if __name__ == "__main__":
+    import sys
+
+    task = sys.argv[1] if len(sys.argv) > 1 else "What is 17 * 23?"
+    result = query_local(task)
+    print(json.dumps(result, indent=2))

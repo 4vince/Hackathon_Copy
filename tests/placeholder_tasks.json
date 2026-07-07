@@ -1,0 +1,26 @@
+[
+    {
+        "task_id": "simple-001",
+        "prompt": "What is 2 + 2?",
+        "expected_difficulty": "easy",
+        "expected_route": "local"
+    },
+    {
+        "task_id": "reasoning-002",
+        "prompt": "Write a proof that the square root of 2 is irrational.",
+        "expected_difficulty": "hard",
+        "expected_route": "remote"
+    },
+    {
+        "task_id": "code-003",
+        "prompt": "Implement a binary search tree in Python with insert, delete, and search.",
+        "expected_difficulty": "medium",
+        "expected_route": "remote"
+    },
+    {
+        "task_id": "summary-004",
+        "prompt": "Summarise the first chapter of 'The Great Gatsby'.",
+        "expected_difficulty": "easy",
+        "expected_route": "local"
+    }
+]
